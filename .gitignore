@@ -1,0 +1,57 @@
+# Môi trường ảo (Virtual Environments)
+venv/
+.venv/
+env/
+ENV/
+
+# File cache và biên dịch của Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Packaging & Phân phối
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Dữ liệu lớn và Dataset (tránh đẩy file dữ liệu nặng lên GitHub)
+data/*
+!data/.gitkeep
+
+# Kết quả huấn luyện, model weights và logs
+saved_models/
+checkpoints/
+logs/
+runs/
+wandb/
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.onnx
+*.log
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# IDE & Hệ điều hành
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
