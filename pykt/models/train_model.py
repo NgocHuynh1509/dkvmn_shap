@@ -1,4 +1,5 @@
 import os
+import json
 import torch
 import numpy as np
 from torch.nn.functional import binary_cross_entropy
@@ -44,6 +45,7 @@ def train_model(model, train_loader, valid_loader, num_epochs, opt, ckpt_path,
     window_testauc, window_testacc = -1, -1
     validauc, validacc = -1, -1
     train_step = 0
+    history = []  # log tung epoch -> history.json (dung de ve bieu do)
 
     if model.model_name == "dkvmn_shap":
         # fit_feature_stats se ghi de diff_table -> giu lai do kho da nap tu JSON
@@ -75,6 +77,10 @@ def train_model(model, train_loader, valid_loader, num_epochs, opt, ckpt_path,
         parts_avg = {k: round(v / max(parts_n, 1), 4) for k, v in parts_sum.items()}
 
         auc, acc = evaluate(model, valid_loader, model.model_name)
+        history.append(dict(epoch=i, train_loss=float(loss_mean), valid_auc=float(auc),
+                            valid_acc=float(acc), **parts_avg))
+        with open(os.path.join(ckpt_path, "history.json"), "w") as f:
+            json.dump(history, f, indent=1)
 
         if auc > max_auc + 1e-3:
             if save_model:

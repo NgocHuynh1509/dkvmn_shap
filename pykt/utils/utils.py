@@ -2,8 +2,6 @@ import os, sys
 import torch
 from torch.utils.data import DataLoader
 import numpy as np
-from pykt.datasets.data_loader import KTDataset
-from pykt.datasets.dkt_forget_dataloader import DktForgetDataset
 
 def set_seed(seed):
     """Set the global random seed.
@@ -27,7 +25,6 @@ def set_seed(seed):
     python_random.seed(seed)
     # cuda env
     import os
-    os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
 
 import datetime

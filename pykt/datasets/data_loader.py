@@ -134,8 +134,9 @@ class KTDataset(Dataset):
 
         df = pd.read_csv(sequence_path)
 
-        # Loc du lieu theo fold
-        df = df[df["fold"].isin(folds)]
+        # Loc du lieu theo fold (test_sequences.csv co the khong co cot fold -> lay het)
+        if "fold" in df.columns:
+            df = df[df["fold"].isin(folds)]
 
         interaction_num = 0
 

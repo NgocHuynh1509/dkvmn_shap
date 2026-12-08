@@ -1,17 +1,18 @@
 """
 Adapter đưa DKVMN-SHAP vào pykt-toolkit.
 
-Đặt file:
-    pykt/models/dkvmn_shap_core.py   <- copy từ dkvmn_shap.py
-    pykt/models/dkvmn_shap.py        <- file này
-
 Quy ước pykt (batch dcur):
-    qseqs, cseqs, rseqs, tseqs                : bước 0 .. L-2
+    qseqs, cseqs, rseqs, tseqs                     : bước 0 .. L-2
     shft_qseqs, shft_cseqs, shft_rseqs, shft_tseqs : bước 1 .. L-1
     masks  (B,L-1) : vị trí shift hợp lệ
     smasks (B,L-1) : vị trí được tính loss / đánh giá
 ID trong pykt bắt đầu từ 0, nên adapter cộng 1 và đặt 0 cho padding.
+
+use_time = False (mặc định): dữ liệu không có timestamp -> khoá nhánh thời gian
+(không có người chơi time_gap, không tính thống kê thời gian, không đọc tseqs).
 """
+import json
+
 import torch
 import torch.nn as nn
 
@@ -21,16 +22,18 @@ from .dkvmn_shap_core import DKVMNSHAP
 class DKVMN_SHAP(nn.Module):
     def __init__(self, num_c, num_q, dim_s=64, size_m=20, beta=1.0, lam_rr=0.1,
                  lam_ent=0.01, k_rel=3, n_sel=32, n_coal=8, use_question=True,
-                 emb_type="qid", emb_path="", pretrain_dim=768, **kwargs):
+                 use_time=False, emb_type="qid", emb_path="", pretrain_dim=768, **kwargs):
         super().__init__()
         self.model_name = "dkvmn_shap"
         self.emb_type = emb_type
         self.use_question = bool(use_question) and num_q > 0
+        self.use_time = bool(use_time)
         self.n_item = num_q if self.use_question else num_c
         self.core = DKVMNSHAP(n_q=self.n_item, n_kc=num_c, n_slots=size_m,
-                              d_k=dim_s, d_v=dim_s, d_h=dim_s)
+                              d_k=dim_s, d_v=dim_s, d_h=dim_s, use_time=self.use_time)
         self.hp = dict(beta=beta, lam_rr=lam_rr, lam_ent=lam_ent,
                        k_rel=k_rel, n_sel=n_sel, n_coal=n_coal)
+        self.diff_loaded = False
         self.register_buffer("diff_table", torch.zeros(self.n_item + 1))
         self.register_buffer("t_stats", torch.tensor([0.0, 1.0]))
 
@@ -39,9 +42,10 @@ class DKVMN_SHAP(nn.Module):
     def _full(dcur, a, b):
         return torch.cat([dcur[a][:, :1], dcur[b]], 1)
 
-    @staticmethod
-    def _has_time(dcur):
-        """True nếu batch có timestamp thật (không rỗng, không toàn 0)."""
+    def _has_time(self, dcur):
+        """True nếu bật use_time VÀ batch có timestamp thật (không rỗng, không toàn 0)."""
+        if not self.use_time:
+            return False
         a, b = dcur.get("tseqs"), dcur.get("shft_tseqs")
         return (a is not None and b is not None and a.numel() > 0 and b.numel() > 0
                 and a.abs().sum().item() > 0)
@@ -69,13 +73,34 @@ class DKVMN_SHAP(nn.Module):
             dt = ((torch.log1p(gap) - self.t_stats[0]) / self.t_stats[1]).float()
             dt = torch.where(valid, dt, torch.zeros_like(dt))
         else:
-            dt = torch.zeros_like(d)
+            dt = torch.zeros_like(d)  # không dùng khi use_time=False
         return item, kc, r, d, dt, valid, sm
 
     # ------------------------------------------------------------------
     @torch.no_grad()
+    def load_difficulty(self, path, is_correct_rate=True):
+        """Nạp độ khó từ JSON {question_id gốc: giá trị}.
+        is_correct_rate=True: giá trị là tỉ lệ làm đúng -> độ khó = 1 - giá trị.
+        Câu không có trong file nhận 0 (= trung bình sau z-score)."""
+        with open(path, encoding="utf-8") as f:
+            raw = {int(k): float(v) for k, v in json.load(f).items()}
+        dev = self.diff_table.device
+        val = torch.full((self.n_item + 1,), float("nan"), device=dev)
+        for qid, v in raw.items():
+            if 0 <= qid + 1 <= self.n_item:
+                val[qid + 1] = 1.0 - v if is_correct_rate else v
+        known = ~torch.isnan(val)
+        known[0] = False
+        x = val[known]
+        diff = torch.zeros_like(val)
+        diff[known] = (x - x.mean()) / x.std().clamp(min=1e-6)
+        self.diff_table.copy_(diff)
+        self.diff_loaded = True
+        return int(known.sum())
+
+    @torch.no_grad()
     def fit_feature_stats(self, train_loader, prior=5.0):
-        """Gọi MỘT LẦN trước khi train: tính bảng độ khó và thống kê thời gian từ tập train."""
+        """Gọi MỘT LẦN trước khi train: tính bảng độ khó (và thống kê thời gian nếu use_time) từ tập train."""
         dev = self.diff_table.device
         cnt = torch.zeros(self.n_item + 1, device=dev)
         wrong = torch.zeros(self.n_item + 1, device=dev)
@@ -96,10 +121,12 @@ class DKVMN_SHAP(nn.Module):
         diff = (diff - diff[1:].mean()) / diff[1:].std().clamp(min=1e-6)
         diff[0] = 0.0
         self.diff_table.copy_(diff)
-        if n > 1:
+        if self.use_time and n > 1:
             mean = s1 / n
             std = max((s2 / n - mean ** 2) ** 0.5, 1e-6)
             self.t_stats.copy_(torch.tensor([mean, std], device=dev))
+        elif self.use_time:
+            print("[dkvmn_shap] use_time=1 nhưng dữ liệu không có timestamp -> time_gap luôn = 0")
 
     def train_loss(self, dcur, rr_mask=None):
         """Trả về loss tổng (BCE + SHAP + RR + ENT) và dict các thành phần để log."""

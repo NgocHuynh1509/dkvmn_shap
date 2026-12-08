@@ -73,10 +73,10 @@ def main():
                 w.writerow([i % N_FOLDS] + row)
     with open(os.path.join(args.out, "test_sequences.csv"), "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
-        w.writerow(head)
+        w.writerow(["fold"] + head)
         for i, (q, c, r) in enumerate(test):
             for row in to_rows(i, q, c, r):
-                w.writerow(row)
+                w.writerow([-1] + row)
 
     print(f"hoc sinh train: {len(train)}, test: {len(test)}")
     print(f"max question id: {max_q}, max concept id: {max_c}")
