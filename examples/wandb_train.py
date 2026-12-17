@@ -61,6 +61,11 @@ def main(params):
         loss_keys = [("beta", "beta"), ("lam_rr", "rr"), ("lam_ent", "ent")]
         if any(model_config.get(k) != default.get(k) for k, _ in loss_keys):
             run_name += "_" + "_".join(f"{t}{model_config.get(k):g}" for k, t in loss_keys)
+    if model_name == "dkvmn":
+        xf = [(k, t) for k, t in (("lam_rr", "rr"), ("lam_sign", "sign"), ("lam_faith", "faith"))
+              if model_config.get(k, 0) > 0]
+        if xf:  # ablation loss XAI khong ghi de ban DKVMN goc
+            run_name += "_xai_" + "_".join(f"{t}{model_config[k]:g}" for k, t in xf)
     ckpt_path = os.path.join(save_dir, run_name)
     os.makedirs(ckpt_path, exist_ok=True)
     with open(os.path.join(ckpt_path, "config.json"), "w") as f:

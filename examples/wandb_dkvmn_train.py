@@ -16,6 +16,12 @@ if __name__ == "__main__":
     parser.add_argument("--learning_rate", type=float, default=1e-3)
     parser.add_argument("--size_m", type=int, default=50)
    
+    # loss XAI (0 = tat -> DKVMN goc)
+    parser.add_argument("--lam_rr", type=float, default=0.0)      # right-for-the-right-reasons
+    parser.add_argument("--lam_sign", type=float, default=0.0)    # attribution co dau
+    parser.add_argument("--lam_faith", type=float, default=0.0)   # trung thuc voi viec xoa that
+    parser.add_argument("--aux_every", type=int, default=1)       # tinh loss XAI moi k buoc
+
     parser.add_argument("--use_wandb", type=int, default=1)
     parser.add_argument("--add_uuid", type=int, default=1)
     args = parser.parse_args()

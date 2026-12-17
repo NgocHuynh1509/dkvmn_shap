@@ -1,0 +1,262 @@
+From f26258138504a2dedeea2650bdba7f0d7c6c5595 Mon Sep 17 00:00:00 2001
+From: claude <claude@example.com>
+Date: Thu, 17 Dec 2026 14:31:03 +0000
+Subject: [PATCH] Add XAI losses (RR / Sign / Faith) computed from gate
+ attribution to DKVMN training
+
+---
+ examples/wandb_dkvmn_train.py |  6 +++
+ examples/wandb_train.py       |  5 +++
+ pykt/models/dkvmn.py          | 33 +++++++++++----
+ pykt/models/train_model.py    | 28 +++++++++++--
+ pykt/models/xai_loss.py       | 78 +++++++++++++++++++++++++++++++++++
+ 5 files changed, 140 insertions(+), 10 deletions(-)
+ create mode 100644 pykt/models/xai_loss.py
+
+diff --git a/examples/wandb_dkvmn_train.py b/examples/wandb_dkvmn_train.py
+index 7344b5b..0faea62 100644
+--- a/examples/wandb_dkvmn_train.py
++++ b/examples/wandb_dkvmn_train.py
+@@ -16,6 +16,12 @@ if __name__ == "__main__":
+     parser.add_argument("--learning_rate", type=float, default=1e-3)
+     parser.add_argument("--size_m", type=int, default=50)
+    
++    # loss XAI (0 = tat -> DKVMN goc)
++    parser.add_argument("--lam_rr", type=float, default=0.0)      # right-for-the-right-reasons
++    parser.add_argument("--lam_sign", type=float, default=0.0)    # attribution co dau
++    parser.add_argument("--lam_faith", type=float, default=0.0)   # trung thuc voi viec xoa that
++    parser.add_argument("--aux_every", type=int, default=1)       # tinh loss XAI moi k buoc
++
+     parser.add_argument("--use_wandb", type=int, default=1)
+     parser.add_argument("--add_uuid", type=int, default=1)
+     args = parser.parse_args()
+diff --git a/examples/wandb_train.py b/examples/wandb_train.py
+index ed24ea9..2a17f07 100644
+--- a/examples/wandb_train.py
++++ b/examples/wandb_train.py
+@@ -61,6 +61,11 @@ def main(params):
+         loss_keys = [("beta", "beta"), ("lam_rr", "rr"), ("lam_ent", "ent")]
+         if any(model_config.get(k) != default.get(k) for k, _ in loss_keys):
+             run_name += "_" + "_".join(f"{t}{model_config.get(k):g}" for k, t in loss_keys)
++    if model_name == "dkvmn":
++        xf = [(k, t) for k, t in (("lam_rr", "rr"), ("lam_sign", "sign"), ("lam_faith", "faith"))
++              if model_config.get(k, 0) > 0]
++        if xf:  # ablation loss XAI khong ghi de ban DKVMN goc
++            run_name += "_xai_" + "_".join(f"{t}{model_config[k]:g}" for k, t in xf)
+     ckpt_path = os.path.join(save_dir, run_name)
+     os.makedirs(ckpt_path, exist_ok=True)
+     with open(os.path.join(ckpt_path, "config.json"), "w") as f:
+diff --git a/pykt/models/dkvmn.py b/pykt/models/dkvmn.py
+index 89bf2ce..a32cda1 100644
+--- a/pykt/models/dkvmn.py
++++ b/pykt/models/dkvmn.py
+@@ -7,8 +7,13 @@ from torch.nn import Module, Parameter, Embedding, Linear, Dropout
+ from torch.nn.init import kaiming_normal_
+ 
+ class DKVMN(Module):
+-    def __init__(self, num_c, dim_s, size_m, dropout=0.2, emb_type='qid', emb_path="", pretrain_dim=768):
++    def __init__(self, num_c, dim_s, size_m, dropout=0.2, emb_type='qid', emb_path="", pretrain_dim=768,
++                 lam_rr=0.0, lam_sign=0.0, lam_faith=0.0, aux_every=1):
+         super().__init__()
++        # he so loss XAI (tat ca = 0 -> huan luyen DKVMN goc, khong doi gi)
++        self.lam_rr, self.lam_sign, self.lam_faith = float(lam_rr), float(lam_sign), float(lam_faith)
++        self.aux_every, self._xstep = max(int(aux_every), 1), 0
++        self.use_xai = (self.lam_rr + self.lam_sign + self.lam_faith) > 0
+         self.model_name = "dkvmn"
+         self.num_c = num_c
+         self.dim_s = dim_s
+@@ -32,7 +37,14 @@ class DKVMN(Module):
+         self.e_layer = Linear(self.dim_s, self.dim_s)
+         self.a_layer = Linear(self.dim_s, self.dim_s)
+ 
+-    def forward(self, q, r, qtest=False):
++    def make_drop_mask(self, shape):
++        """Mask dropout dung chung giua cac forward trong 1 buoc (None neu khong can)."""
++        pdrop = self.dropout_layer.p
++        if (not self.training) or pdrop <= 0:
++            return None
++        return (torch.rand(*shape, self.dim_s, device=self.Mk.device) > pdrop).float() / (1 - pdrop)
++
++    def forward(self, q, r, qtest=False, write_mask=None, drop_mask=None):
+         emb_type = self.emb_type
+         batch_size = q.shape[0]
+         if emb_type == "qid":
+@@ -40,6 +52,11 @@ class DKVMN(Module):
+             k = self.k_emb_layer(q)
+             v = self.v_emb_layer(x)
+         
++        # write_mask (B,L): cong ghi cua tung tuong tac (1 = ghi, 0 = bo qua); co the la tensor
++        # requires_grad de lay attribution dp/dm (loss XAI)
++        if write_mask is None:
++            write_mask = torch.ones(q.shape, device=q.device)
++
+         Mvt = self.Mv0.unsqueeze(0).repeat(batch_size, 1, 1)
+ 
+         Mv = [Mvt]
+@@ -50,11 +67,12 @@ class DKVMN(Module):
+         e = torch.sigmoid(self.e_layer(v))
+         a = torch.tanh(self.a_layer(v))
+ 
+-        for et, at, wt in zip(
+-            e.permute(1, 0, 2), a.permute(1, 0, 2), w.permute(1, 0, 2)
++        for et, at, wt, mt in zip(
++            e.permute(1, 0, 2), a.permute(1, 0, 2), w.permute(1, 0, 2),
++            write_mask.permute(1, 0)
+         ):
+-            Mvt = Mvt * (1 - (wt.unsqueeze(-1) * et.unsqueeze(1))) + \
+-                (wt.unsqueeze(-1) * at.unsqueeze(1))
++            wt = wt.unsqueeze(-1) * mt.view(-1, 1, 1)
++            Mvt = Mvt * (1 - (wt * et.unsqueeze(1))) + (wt * at.unsqueeze(1))
+             Mv.append(Mvt)
+ 
+         Mv = torch.stack(Mv, dim=1)
+@@ -71,7 +89,8 @@ class DKVMN(Module):
+                 )
+             )
+         )
+-        p = self.p_layer(self.dropout_layer(f))
++        fd = f * drop_mask if drop_mask is not None else self.dropout_layer(f)
++        p = self.p_layer(fd)
+ 
+         p = torch.sigmoid(p)
+         # print(f"p: {p.shape}")
+diff --git a/pykt/models/train_model.py b/pykt/models/train_model.py
+index 95dac38..27b314c 100644
+--- a/pykt/models/train_model.py
++++ b/pykt/models/train_model.py
+@@ -5,6 +5,7 @@ import numpy as np
+ from torch.nn.functional import binary_cross_entropy
+ from torch.nn.utils.clip_grad import clip_grad_norm_
+ from .evaluate_model import evaluate
++from .xai_loss import xai_aux_loss
+ 
+ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+ 
+@@ -31,8 +32,29 @@ def model_forward(model, data):
+         sm = dcur["smasks"].to(device)
+         cc = torch.cat((c[:, 0:1], cshft), dim=1)
+         cr = torch.cat((r[:, 0:1], rshft), dim=1)
+-        y = model(cc.long(), cr.long())
+-        return cal_loss([y[:, 1:]], rshft, sm), {}
++        cc, cr = cc.long(), cr.long()
++        if not model.use_xai:                         # DKVMN goc, khong doi gi
++            y = model(cc, cr)
++            return cal_loss([y[:, 1:]], rshft, sm), {}
++
++        # ---- DKVMN + loss XAI (RR / Sign / Faith): attribution tinh trong luc train ----
++        model._xstep += 1
++        if model._xstep % model.aux_every != 0:       # tiet kiem: chi tinh loss XAI moi aux_every buoc
++            y = model(cc, cr)
++            loss = cal_loss([y[:, 1:]], rshft, sm)
++            return loss, {"task": float(loss.detach())}
++        gate = torch.ones(cc.shape, device=device, requires_grad=True)   # cong ghi cua tung tuong tac
++        dmask = model.make_drop_mask(cc.shape)
++        y = model(cc, cr, write_mask=gate, drop_mask=dmask)
++        loss = cal_loss([y[:, 1:]], rshft, sm)        # L_task (BCE goc)
++        m = dcur["masks"].to(device).bool()
++        valid = torch.cat([m[:, :1], m], 1)           # (B,L) vi tri that
++        score = torch.cat([torch.zeros_like(m[:, :1]), sm.bool()], 1)  # (B,L) vi tri cham diem
++        aux, parts = xai_aux_loss(model, cc, cr, y, gate, dmask, valid, score,
++                                  lam_rr=model.lam_rr, lam_sign=model.lam_sign,
++                                  lam_faith=model.lam_faith)
++        parts["task"] = float(loss.detach())
++        return loss + aux, parts
+ 
+     raise ValueError(f"model {model_name} chua duoc ho tro trong train_model")
+ 
+@@ -63,7 +85,7 @@ def train_model(model, train_loader, valid_loader, num_epochs, opt, ckpt_path,
+             loss, parts = model_forward(model, data)
+             opt.zero_grad()
+             loss.backward()
+-            if model.model_name == "dkvmn_shap":
++            if model.model_name == "dkvmn_shap" or getattr(model, "use_xai", False):
+                 clip_grad_norm_(model.parameters(), 5.0)
+             opt.step()
+ 
+diff --git a/pykt/models/xai_loss.py b/pykt/models/xai_loss.py
+new file mode 100644
+index 0000000..1f09177
+--- /dev/null
++++ b/pykt/models/xai_loss.py
+@@ -0,0 +1,78 @@
++"""
++Loss XAI cho DKVMN: giai thich duoc TINH NGAY TRONG LUC HUAN LUYEN roi dua vao loss.
++
++Attribution: moi tuong tac j trong lich su co mot "cong ghi" m_j in [0,1] (m_j = 1: ghi vao value
++memory, 0: bo qua). a_j(t) = dp_t / dm_j la dong gop co dau cua tuong tac j len du doan
++(xap xi bac 1 cua viec xoa j: p_t(day du) - p_t(xoa j) ~ a_j). Tinh bang autograd voi
++create_graph=True nen loss lan truyen nguoc qua chinh giai thich.
++
++Voi moi chuoi chon 1 concept c*: tuong tac "dung ly do" = cac lan lam bai truoc do cung concept c*;
++cac buoc can du doan = cac buoc thuoc c* da co lich su c*. g_j = d(sum_t p_t)/dm_j (t trong buoc can du doan).
++
++3 loss XAI:
++  L_rr    (Right-for-the-Right-Reasons): ti le |attribution| roi vao tuong tac KHAC concept
++                                         -> du doan phai dua vao lich su dung concept.
++  L_sign  (Attribution co dau)         : tuong tac cung concept lam DUNG phai co attribution >= 0,
++                                         lam SAI phai co attribution <= 0 (ti le khoi luong sai dau).
++  L_faith (Trung thuc/faithfulness)    : tong attribution cua cac tuong tac quan trong phai khop
++                                         voi muc thay doi THAT khi xoa chung (forward lan 2).
++"""
++import torch
++import torch.nn.functional as F
++
++EPS = 1e-6
++
++
++def xai_aux_loss(model, q, r, p, gate, drop_mask, valid, score_mask,
++                 lam_rr=0.0, lam_sign=0.0, lam_faith=0.0):
++    """
++    q, r       (B,L) long  : cung khuon voi model(q, r)
++    p          (B,L)       : du doan tu forward co gate (cung do thi voi L_task)
++    gate       (B,L)       : tensor requires_grad da truyen vao model qua write_mask
++    drop_mask  (B,L,D)|None: mask dropout dung chung giua cac forward (so sanh khong bi nhieu)
++    valid      (B,L) bool  : vi tri that;  score_mask (B,L) bool: vi tri cham diem
++    Tra ve (aux_loss, parts dict float).
++    """
++    B, L = q.shape
++    zero = p.new_zeros(())
++
++    cand = valid & score_mask
++    rnd = torch.rand(B, L, device=q.device).masked_fill(~cand, -1.0)
++    c_star = q.gather(1, rnd.argmax(1, keepdim=True))
++    imp = (q == c_star) & valid                                   # tuong tac dung ly do
++    cnt = imp.long().cumsum(1) - imp.long()
++    target = imp & (cnt > 0) & score_mask                         # buoc can giai thich
++    unimp = (~imp) & valid
++    has = target.any(1)                                           # chuoi co buoc can giai thich
++    if not has.any():
++        return zero, {}
++
++    # ---- attribution co dau: g_j = d(sum_t p_t)/d m_j (giu do thi de lan truyen nguoc) ----
++    score = (p * target.float()).sum()
++    g = torch.autograd.grad(score, gate, create_graph=True, retain_graph=True)[0]   # (B,L)
++    tot = g.abs().sum(1) + EPS
++    parts, aux = {}, zero
++
++    if lam_rr > 0:
++        l_rr = ((g.abs() * unimp.float()).sum(1) / tot)[has].mean()
++        aux = aux + lam_rr * l_rr
++        parts["rr"] = float(l_rr.detach())
++
++    if lam_sign > 0:
++        s = 2.0 * r.float() - 1.0                                 # +1 dung, -1 sai
++        bad = F.relu(-s * g) * imp.float()                        # attribution sai dau
++        l_sign = (bad.sum(1) / tot)[has].mean()
++        aux = aux + lam_sign * l_sign
++        parts["sign"] = float(l_sign.detach())
++
++    if lam_faith > 0:
++        keep = (~imp & valid).float() + (~valid).float()          # xoa chi cac tuong tac quan trong
++        p_del = model(q, r, write_mask=keep, drop_mask=drop_mask)
++        n_t = target.float().sum(1).clamp(min=1.0)
++        actual = ((p_del - p) * target.float()).sum(1)            # thay doi THAT khi xoa
++        pred = -(g * imp.float()).sum(1)                          # thay doi do attribution DU DOAN
++        l_faith = (((actual - pred) / n_t) ** 2)[has].mean()
++        aux = aux + lam_faith * l_faith
++        parts["faith"] = float(l_faith.detach())
++
++    return aux, parts
+-- 
+2.43.0
+

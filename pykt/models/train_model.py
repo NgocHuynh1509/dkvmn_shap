@@ -5,6 +5,7 @@ import numpy as np
 from torch.nn.functional import binary_cross_entropy
 from torch.nn.utils.clip_grad import clip_grad_norm_
 from .evaluate_model import evaluate
+from .xai_loss import xai_aux_loss
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -31,8 +32,29 @@ def model_forward(model, data):
         sm = dcur["smasks"].to(device)
         cc = torch.cat((c[:, 0:1], cshft), dim=1)
         cr = torch.cat((r[:, 0:1], rshft), dim=1)
-        y = model(cc.long(), cr.long())
-        return cal_loss([y[:, 1:]], rshft, sm), {}
+        cc, cr = cc.long(), cr.long()
+        if not model.use_xai:                         # DKVMN goc, khong doi gi
+            y = model(cc, cr)
+            return cal_loss([y[:, 1:]], rshft, sm), {}
+
+        # ---- DKVMN + loss XAI (RR / Sign / Faith): attribution tinh trong luc train ----
+        model._xstep += 1
+        if model._xstep % model.aux_every != 0:       # tiet kiem: chi tinh loss XAI moi aux_every buoc
+            y = model(cc, cr)
+            loss = cal_loss([y[:, 1:]], rshft, sm)
+            return loss, {"task": float(loss.detach())}
+        gate = torch.ones(cc.shape, device=device, requires_grad=True)   # cong ghi cua tung tuong tac
+        dmask = model.make_drop_mask(cc.shape)
+        y = model(cc, cr, write_mask=gate, drop_mask=dmask)
+        loss = cal_loss([y[:, 1:]], rshft, sm)        # L_task (BCE goc)
+        m = dcur["masks"].to(device).bool()
+        valid = torch.cat([m[:, :1], m], 1)           # (B,L) vi tri that
+        score = torch.cat([torch.zeros_like(m[:, :1]), sm.bool()], 1)  # (B,L) vi tri cham diem
+        aux, parts = xai_aux_loss(model, cc, cr, y, gate, dmask, valid, score,
+                                  lam_rr=model.lam_rr, lam_sign=model.lam_sign,
+                                  lam_faith=model.lam_faith)
+        parts["task"] = float(loss.detach())
+        return loss + aux, parts
 
     raise ValueError(f"model {model_name} chua duoc ho tro trong train_model")
 
@@ -63,7 +85,7 @@ def train_model(model, train_loader, valid_loader, num_epochs, opt, ckpt_path,
             loss, parts = model_forward(model, data)
             opt.zero_grad()
             loss.backward()
-            if model.model_name == "dkvmn_shap":
+            if model.model_name == "dkvmn_shap" or getattr(model, "use_xai", False):
                 clip_grad_norm_(model.parameters(), 5.0)
             opt.step()
 
